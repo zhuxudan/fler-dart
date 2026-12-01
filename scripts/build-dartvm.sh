@@ -506,6 +506,36 @@ if not already(name, 'NO_SPLIT_SNAPSHOT_SYMBOLS'):
     save(name, s)
     print('  ElfHelper.cpp: unified snapshot symbols guarded')
 
+# 8. DartTypes.cpp：防御性处理未知 AbstractType（v0.6.2 修复 3.13.4 分析崩溃）
+#    现象：DartTypes.cpp:330 FATAL("Invalid abstract type") → SIGABRT → rawCode=-997。
+#    原因：FindOrAdd(AbstractTypePtr) 的 switch 未覆盖运行期出现的 class id，
+#          遇到未识别的 AbstractType 子类时直接 FATAL 终止进程。
+#    处理：无条件把 FATAL 行替换为容错返回——打印警告并把该对象按 kDynamicCid
+#          的 Type 占位返回，避免进程崩溃（该类型显示为 dynamic，不影响其余解析）。
+#    无害性：已知类型在 switch 中已 return，走到这里必然是原本会 FATAL 的未知类型；
+#            用 fprintf(stderr) 而非 std::cerr，避免额外头文件依赖。
+name = 'DartTypes.cpp'
+if not already(name, 'fler-dart v0.6.2 unknown abstract type'):
+    s = load(name)
+    i = next(k for k in range(len(s)) if 'FATAL("Invalid abstract type");' in s[k])
+    indent = indent_of(s[i])
+    s[i:i + 1] = [
+        indent + '// fler-dart v0.6.2: unknown abstract type -> dynamic placeholder (avoid SIGABRT)',
+        indent + 'fprintf(stderr, "fler-dart: unknown abstract type cid=%ld, using dynamic placeholder\\n",',
+        indent + '        (long)abTypePtr.GetClassId());',
+        indent + '{',
+        indent + '    auto dyn_cid = (uint32_t)dart::kDynamicCid;',
+        indent + '    if (dyn_cid < classes.size() && classes[dyn_cid] != nullptr)',
+        indent + '        return FindOrAdd(dyn_cid, &DartTypeArguments::Null);',
+        indent + '    // 极端兜底：dynamic 类不可用时返回类型参数占位，bound 指向自身避免 ToString 空指针',
+        indent + '    auto fallback = new DartTypeParameter(false, 0, 0, false);',
+        indent + '    fallback->bound = fallback;',
+        indent + '    return fallback;',
+        indent + '}',
+    ]
+    save(name, s)
+    print('  DartTypes.cpp: unknown abstract type FATAL -> dynamic placeholder')
+
 print('  Dart 3.13+ compat patches applied')
 PYEOF
 
