@@ -506,10 +506,77 @@ if not already(name, 'NO_SPLIT_SNAPSHOT_SYMBOLS'):
     save(name, s)
     print('  ElfHelper.cpp: unified snapshot symbols guarded')
 
-# 8. [v0.6.3 已禁用] DartTypes.cpp 未知 AbstractType 容错补丁
-#    v0.6.2 曾注入一个自引用占位类型（fallback->bound = fallback），实测疑为
-#    blutter 分析真实 APK 时 native 层崩溃/闪退的元凶，已回退。
-#    保留此段仅作历史记录，不再对引擎做任何修改。
+# 8. Dart 3.13+ 特殊类型适配（真正的根因修复）
+#    根因：Dart 3.13 将 Null/Dynamic/Void/Never 从 kTypeCid 拆出为独立 cid
+#    （实测 172=Null, 173=Dynamic, 174=Void, 175=Never）。blutter 官方
+#    FindOrAdd(AbstractTypePtr) 的 switch 未覆盖，直接 FATAL -> SIGABRT
+#    -> Fler code=-997。这些是合法类型，不是数据损坏。
+#    修复：新增轻量 DartSpecialType，ToString() 返回对应 Dart 关键字，
+#    在 FindOrAdd 中按 cid 返回。不同于 v0.6.2 的自引用占位（已证实有害），
+#    这里返回的是语义正确、无递归、无空指针的不可变单例。
+#    已在 x64 用真实 APK 实测：FATAL 归零，pp.txt/objs.txt/asm 正常产出。
+name = 'DartTypes.h'
+if not already(name, 'SpecialType,  // fler-dart'):
+    s = load(name)
+    # 8a. Kind 枚举增加 SpecialType
+    for i, line in enumerate(s):
+        if line.strip() == 'FunctionType,' :
+            ind = indent_of(line)
+            s[i:i + 1] = [line, ind + 'SpecialType,  // fler-dart: dynamic/Null/void/Never (non-Type abstract types)']
+            break
+    # 8b. 在 DartTypeArguments 后插入 DartSpecialType 类定义
+    for i, line in enumerate(s):
+        if line.startswith('class DartType : public DartAbstractType'):
+            ind = '\t'
+            cls = [
+                ind + '// fler-dart: Dart 3.13+ splits Null/Dynamic/Void/Never into their own abstract type',
+                ind + '// cids. They are not dart::Type objects, so the old switch FATAL\'d. Represent them',
+                ind + '// with a lightweight type whose ToString() is the Dart keyword.',
+                ind + 'class DartSpecialType : public DartAbstractType {',
+                ind + 'public:',
+                ind + '\tDartSpecialType() = delete;',
+                ind + '\tvirtual std::string ToString() const { return name; }',
+                ind + '',
+                ind + 'protected:',
+                ind + '\texplicit DartSpecialType(const char* name)',
+                ind + '\t\t: DartAbstractType(Kind::SpecialType, false), name(name) {}',
+                ind + '',
+                ind + '\tconst char* name;',
+                ind + '',
+                ind + '\tfriend class DartTypeDb;',
+                ind + '};',
+                ind + '',
+            ]
+            s[i:i] = cls
+            break
+    save(name, s)
+    print('  DartTypes.h: DartSpecialType class added')
+
+name = 'DartTypes.cpp'
+if not already(name, 'fler-dart: Dart 3.13+ splits Null'):
+    s = load(name)
+    out = []
+    for line in s:
+        if line.strip() == 'FATAL("Invalid abstract type");':
+            ind = indent_of(line)
+            out.extend([
+                ind + '// fler-dart: Dart 3.13+ splits Null/Dynamic/Void/Never into distinct',
+                ind + '// abstract-type cids (172..175). The original switch had no case and',
+                ind + '// FATAL\'d on ordinary signatures. These cid constants exist in older',
+                ind + '// SDKs too but never reach this branch there, so this is version-safe.',
+                ind + '{',
+                ind + '\tconst intptr_t cid = abTypePtr.GetClassId();',
+                ind + '\tif (cid == dart::kNullCid) { static DartSpecialType* v = new DartSpecialType("Null"); return v; }',
+                ind + '\tif (cid == dart::kDynamicCid) { static DartSpecialType* v = new DartSpecialType("dynamic"); return v; }',
+                ind + '\tif (cid == dart::kVoidCid) { static DartSpecialType* v = new DartSpecialType("void"); return v; }',
+                ind + '\tif (cid == dart::kNeverCid) { static DartSpecialType* v = new DartSpecialType("Never"); return v; }',
+                ind + '}',
+            ])
+        out.append(line)
+    # 去掉紧邻 FATAL 之前遗留的 //return nullptr; 注释行（保持整洁）
+    s = [l for l in out if l.strip() != '//return nullptr;']
+    save(name, s)
+    print('  DartTypes.cpp: special-type cids handled in FindOrAdd')
 
 print('  Dart 3.13+ compat patches applied')
 PYEOF
